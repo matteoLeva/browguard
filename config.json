@@ -1,0 +1,18 @@
+{
+  "camera_index": 0,
+  "cooldown_seconds": 12,
+  "fps_limit": 15,
+  "persist_seconds": 1.2,
+  "phrases": [
+    "Stop! Hands away from your face",
+    "STOP",
+    "Hands down, please",
+    "Mani giù, per favore",
+    "Lascia stare le sopracciglia",
+    "Basta così..."
+  ],
+  "show_preview": true,
+  "sound_file": "/System/Library/Sounds/Sosumi.aiff",
+  "threshold": 0.18,
+  "volume": 0.5
+}

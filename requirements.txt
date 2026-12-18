@@ -1,0 +1,5 @@
+# Pinned versions tested on macOS with Python 3.11.
+# mediapipe 0.10.21 still ships mp.solutions (Face Mesh + Hands), which BrowGuard needs.
+mediapipe==0.10.21
+opencv-python==4.11.0.86
+numpy==1.26.4

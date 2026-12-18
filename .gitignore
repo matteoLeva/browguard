@@ -1,0 +1,13 @@
+# Virtual environment
+.venv/
+venv/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Local alarm counters
+counts.json
+
+# macOS
+.DS_Store
