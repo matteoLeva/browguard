@@ -95,8 +95,9 @@ class DetectionInvariantsTest(unittest.TestCase):
         )
         self.assertEqual(main.HAND_POINTS, [4, 8, 12, 16, 20, 0])
         self.assertEqual(main.DEFAULTS["threshold"], 0.18)
-        self.assertEqual(main.DEFAULTS["persist_seconds"], 0.5)
+        self.assertEqual(main.DEFAULTS["persist_seconds"], 2.0)
         self.assertEqual(main.DEFAULTS["cooldown_seconds"], 12)
+        self.assertEqual(main.DEFAULTS["volume"], 1.0)
         self.assertTrue(hasattr(main.BrowGuard, "min_hand_brow_distance"))
 
     def test_defaults_and_config(self):
@@ -106,10 +107,21 @@ class DetectionInvariantsTest(unittest.TestCase):
         cfg = main.load_config()
         self.assertIs(cfg["hide_windows"], False)
         self.assertNotIn("sound_file", cfg)
-        self.assertEqual(cfg["volume"], 0.5)
+        self.assertEqual(cfg["volume"], 1.0)
         self.assertEqual(cfg["threshold"], 0.18)
-        self.assertEqual(cfg["persist_seconds"], 1.2)
+        self.assertEqual(cfg["persist_seconds"], 2.0)
         self.assertEqual(cfg["cooldown_seconds"], 12)
+        self.assertEqual(cfg["camera_index"], 0)
+        self.assertEqual(cfg["fps_limit"], 15)
+        self.assertTrue(cfg["show_preview"])
+        self.assertEqual(len(cfg["phrases"]), 6)
+
+    def test_min_hand_brow_distance_returns_distance_pinch_pos(self):
+        guard = _guard()
+        frame = mock.Mock()
+        guard.face.process = lambda rgb: types.SimpleNamespace(multi_face_landmarks=None)
+        guard.hands.process = lambda rgb: types.SimpleNamespace(multi_hand_landmarks=None)
+        self.assertEqual(guard.min_hand_brow_distance(frame), (None, None, None))
 
 
 class ScreenLockedTest(unittest.TestCase):
@@ -313,7 +325,7 @@ class CameraReleaseTest(unittest.TestCase):
     def test_q_in_on_state_quits_and_releases(self):
         cap = FakeCap()
         guard = _guard(show_preview=True, fps_limit=30)
-        guard.min_hand_brow_distance = lambda frame: None
+        guard.min_hand_brow_distance = lambda frame: (None, None, None)
         with mock.patch.object(main.cv2, "VideoCapture", return_value=cap), mock.patch.object(
             main.cv2, "destroyAllWindows"
         ) as destroy, mock.patch.object(main.cv2, "waitKey", return_value=ord("q")), mock.patch.object(
@@ -369,6 +381,197 @@ class CameraReleaseTest(unittest.TestCase):
             guard.run()
         self.assertGreaterEqual(cap.release_calls, 1)
         destroy.assert_called()
+
+
+FRAC_PATH = "/tmp/browguard_frac"
+
+
+def _read_frac():
+    try:
+        return Path(FRAC_PATH).read_text()
+    except OSError:
+        return None
+
+
+def _write_frac(value):
+    Path(FRAC_PATH).write_text(str(value))
+
+
+class FakeClock:
+    def __init__(self, t=1000.0):
+        self.t = t
+        self._real_sleep = time.sleep
+
+    def time(self):
+        return self.t
+
+    def sleep(self, seconds):
+        self.t += max(0.0, float(seconds))
+        self._real_sleep(0)
+
+
+class DetectionLogicTest(unittest.TestCase):
+    def setUp(self):
+        _write_frac("0")
+
+    def tearDown(self):
+        _write_frac("0")
+
+    def _run_with_detector(self, detector, stop_when, timeout=2.0, **cfg):
+        clock = FakeClock()
+        guard = _guard(show_preview=False, fps_limit=30, persist_seconds=2.0, **cfg)
+        guard.min_hand_brow_distance = detector
+        alarms = []
+
+        def fake_alarm():
+            alarms.append(clock.t)
+            guard.running = False
+
+        guard.alarm = fake_alarm
+        cap = FakeCap()
+        with mock.patch.object(main.cv2, "VideoCapture", return_value=cap), mock.patch.object(
+            main.cv2, "destroyAllWindows"
+        ), mock.patch.object(main, "screen_locked", return_value=False), mock.patch.object(
+            main, "_quit_menu_bar"
+        ), mock.patch.object(main.time, "time", side_effect=clock.time), mock.patch.object(
+            main.time, "sleep", side_effect=clock.sleep
+        ), mock.patch("sys.stdout", new=io.StringIO()):
+            thread = threading.Thread(target=guard.run, daemon=True)
+            thread.start()
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if stop_when(guard, clock, alarms):
+                    break
+                time.sleep(0.01)
+            guard.running = False
+            thread.join(timeout=2.0)
+        self.assertFalse(thread.is_alive(), "guard.run() did not exit")
+        return guard, clock, alarms
+
+    def test_pinch_in_zone_triggers_alarm_after_persist(self):
+        def detector(frame):
+            return 0.10, 0.10, (0.50, 0.40)
+
+        guard, clock, alarms = self._run_with_detector(
+            detector,
+            lambda g, c, a: bool(a) or c.t >= 1003.0,
+        )
+        self.assertTrue(alarms, "pinch held in zone should alarm")
+        self.assertGreaterEqual(alarms[0] - 1000.0, 2.0)
+        self.assertLess(alarms[0] - 1000.0, 2.5)
+
+    def test_scratching_oscillation_resets_timer(self):
+        xs = [0.40, 0.55]
+
+        def detector(frame):
+            detector.n = getattr(detector, "n", 0) + 1
+            return 0.10, 0.40, (xs[detector.n % 2], 0.40)
+
+        guard, clock, alarms = self._run_with_detector(
+            detector,
+            lambda g, c, a: bool(a) or c.t >= 1004.0,
+        )
+        self.assertFalse(alarms, "scratching should not alarm")
+        self.assertIsNotNone(guard.state.in_zone_since)
+        self.assertGreater(guard.state.in_zone_since, 1002.0)
+
+    def test_still_hand_alarms_after_two_point_five_seconds(self):
+        def detector(frame):
+            return 0.10, 0.40, (0.50, 0.40)
+
+        guard, clock, alarms = self._run_with_detector(
+            detector,
+            lambda g, c, a: bool(a) or c.t >= 1003.2,
+        )
+        self.assertTrue(alarms, "still hand in zone should alarm after 2.5s")
+        self.assertGreaterEqual(alarms[0] - 1000.0, 2.5)
+        self.assertLess(alarms[0] - 1000.0, 2.8)
+
+    def test_frac_written_during_suspicious_pinch(self):
+        seen = {"max": 0.0}
+
+        def detector(frame):
+            try:
+                seen["max"] = max(seen["max"], float(_read_frac() or 0))
+            except ValueError:
+                pass
+            return 0.10, 0.10, (0.50, 0.40)
+
+        self._run_with_detector(
+            detector,
+            lambda g, c, a: seen["max"] > 0 or bool(a) or c.t >= 1001.5,
+        )
+        self.assertGreater(seen["max"], 0.0)
+
+    def test_frac_reset_on_pause_lock_off_and_exit(self):
+        cap = FakeCap()
+        guard = _guard(show_preview=False, fps_limit=30)
+        guard.state.paused_until = time.time() + 30
+        _write_frac("0.8")
+        with mock.patch.object(main.cv2, "VideoCapture", return_value=cap), mock.patch.object(
+            main.cv2, "destroyAllWindows"
+        ), mock.patch.object(main, "screen_locked", return_value=False), mock.patch.object(
+            main, "_quit_menu_bar"
+        ), mock.patch("sys.stdout", new=io.StringIO()):
+            thread = threading.Thread(target=guard.run, daemon=True)
+            thread.start()
+            deadline = time.time() + 2.0
+            while time.time() < deadline and _read_frac() != "0":
+                time.sleep(0.02)
+            guard.running = False
+            thread.join(timeout=2.0)
+        self.assertEqual(_read_frac(), "0")
+
+        cap = FakeCap()
+        guard = _guard(show_preview=False, fps_limit=30)
+        _write_frac("0.8")
+        with mock.patch.object(main.cv2, "VideoCapture", return_value=cap), mock.patch.object(
+            main.cv2, "destroyAllWindows"
+        ), mock.patch.object(main, "screen_locked", return_value=True), mock.patch.object(
+            main, "_quit_menu_bar"
+        ), mock.patch("sys.stdout", new=io.StringIO()):
+            thread = threading.Thread(target=guard.run, daemon=True)
+            thread.start()
+            deadline = time.time() + 2.0
+            while time.time() < deadline and _read_frac() != "0":
+                time.sleep(0.02)
+            guard.running = False
+            thread.join(timeout=2.0)
+        self.assertEqual(_read_frac(), "0")
+
+        cap = FakeCap()
+        guard = _guard(show_preview=True, fps_limit=30)
+        guard.enabled = False
+        _write_frac("0.8")
+        with mock.patch.object(main.cv2, "VideoCapture", return_value=cap), mock.patch.object(
+            main.cv2, "destroyAllWindows"
+        ), mock.patch.object(main.cv2, "waitKey", return_value=-1), mock.patch.object(
+            main, "screen_locked", return_value=False
+        ), mock.patch.object(main, "_quit_menu_bar"), mock.patch("sys.stdout", new=io.StringIO()):
+            thread = threading.Thread(target=guard.run, daemon=True)
+            thread.start()
+            deadline = time.time() + 2.0
+            while time.time() < deadline and _read_frac() != "0":
+                time.sleep(0.02)
+            guard.running = False
+            thread.join(timeout=2.0)
+        self.assertEqual(_read_frac(), "0")
+
+        cap = FakeCap()
+        guard = _guard(show_preview=False, fps_limit=30)
+        guard.min_hand_brow_distance = lambda frame: (None, None, None)
+        _write_frac("0.8")
+        with mock.patch.object(main.cv2, "VideoCapture", return_value=cap), mock.patch.object(
+            main.cv2, "destroyAllWindows"
+        ), mock.patch.object(main, "screen_locked", return_value=False), mock.patch.object(
+            main, "_quit_menu_bar"
+        ), mock.patch("sys.stdout", new=io.StringIO()):
+            thread = threading.Thread(target=guard.run, daemon=True)
+            thread.start()
+            time.sleep(0.1)
+            guard.running = False
+            thread.join(timeout=2.0)
+        self.assertEqual(_read_frac(), "0")
 
 
 if __name__ == "__main__":

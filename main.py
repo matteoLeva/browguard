@@ -22,9 +22,9 @@ PHRASES_DEFAULT = ["Stop! Hands away from your face", "STOP",
 DEFAULTS = {
     "camera_index": 0,
     "threshold": 0.18,          # distanza mano-sopracciglia / larghezza viso
-    "persist_seconds": 0.5,     # tempo minimo in zona prima dell'allarme
+    "persist_seconds": 2.0,     # tempo minimo in zona prima dell'allarme
     "cooldown_seconds": 12,     # pausa dopo un allarme
-    "volume": 0.5,              # 0..1 (afplay -v)
+    "volume": 1.0,              # 0..1 (afplay -v)
     "hide_windows": False,      # opt-in: F11 Show Desktop (needs Accessibility)
     "show_preview": True,
     "fps_limit": 15,            # risparmio batteria
@@ -181,17 +181,21 @@ class BrowGuard:
         face_res = self.face.process(rgb)
         hand_res = self.hands.process(rgb)
         if not face_res.multi_face_landmarks or not hand_res.multi_hand_landmarks:
-            return None
+            return None, None, None
         lm = face_res.multi_face_landmarks[0].landmark
         brows = [(lm[i].x, lm[i].y) for i in ZONES]
         face_w = dist((lm[234].x, lm[234].y), (lm[454].x, lm[454].y)) or 1e-6
-        best = None
+        best = None; pinch = None; pos = None
         for hand in hand_res.multi_hand_landmarks:
+            thumb = (hand.landmark[4].x, hand.landmark[4].y)
+            index = (hand.landmark[8].x, hand.landmark[8].y)
+            pinch = dist(thumb, index) / face_w
+            pos = index
             for i in HAND_POINTS:
                 p = (hand.landmark[i].x, hand.landmark[i].y)
                 d = min(dist(p, b) for b in brows) / face_w
                 best = d if best is None else min(best, d)
-        return best
+        return best, pinch, pos
 
     def run(self):
         print("BrowGuard active. Press q in the preview window or Ctrl+C in Terminal to quit.",
@@ -204,10 +208,18 @@ class BrowGuard:
                 if time.time() < self.state.paused_until or screen_locked():
                     if cap.isOpened():
                         cap.release()
+                    try:
+                        open("/tmp/browguard_frac","w").write("0")
+                    except Exception:
+                        pass
                     time.sleep(0.5); continue
                 if not self.enabled:
                     if cap.isOpened():
                         cap.release()
+                    try:
+                        open("/tmp/browguard_frac","w").write("0")
+                    except Exception:
+                        pass
                     import numpy as np
                     frame = np.zeros((480,640,3), dtype=np.uint8)
                     cv2.rectangle(frame, (490,10), (630,60), (0,0,255), -1)
@@ -232,14 +244,34 @@ class BrowGuard:
                     cap.release(); cap = cv2.VideoCapture(self.cfg["camera_index"])
                     continue
                 frame = cv2.flip(frame, 1)
-                d = self.min_hand_brow_distance(frame)
+                d, pinch, pos = self.min_hand_brow_distance(frame)
                 now = time.time()
+                frac = 0
+                suspicious = pinch is not None and pinch < 0.25
+                if self.state.in_zone_since and suspicious:
+                    frac = min(1.0, (time.time()-self.state.in_zone_since)/self.cfg["persist_seconds"])
+                try:
+                    open("/tmp/browguard_frac","w").write(str(frac))
+                except Exception:
+                    pass
                 if self.enabled and d is not None and d < self.cfg["threshold"]:
                     if self.state.in_zone_since is None:
                         self.state.in_zone_since = now
                     elif now - self.state.in_zone_since >= self.cfg["persist_seconds"]:
-                        self.alarm()
-                        self.state.in_zone_since = None
+                        hist = getattr(self, "_pos_hist", [])
+                        hist.append(pos); self._pos_hist = hist[-15:]
+                        reversals = 0
+                        for a, b, c in zip(hist, hist[1:], hist[2:]):
+                            if a and b and c and (b[0]-a[0])*(c[0]-b[0]) < 0:
+                                reversals += 1
+                        scratching = reversals >= 4
+                        pinching = pinch is not None and pinch < 0.25
+                        still_long = now - self.state.in_zone_since >= 2.5
+                        if scratching and not pinching:
+                            self.state.in_zone_since = now  # è una grattata, reset
+                        elif pinching or still_long:
+                            self.alarm()
+                            self.state.in_zone_since = None
                 else:
                     self.state.in_zone_since = None
                 if self.state.show_preview:
@@ -265,6 +297,10 @@ class BrowGuard:
         except KeyboardInterrupt:
             pass
         finally:
+            try:
+                open("/tmp/browguard_frac","w").write("0")
+            except Exception:
+                pass
             cap.release()
             cv2.destroyAllWindows()
             _quit_menu_bar()

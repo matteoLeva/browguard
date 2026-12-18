@@ -9,5 +9,12 @@ __pycache__/
 # Local alarm counters
 counts.json
 
+# Personal training data (never commit)
+dataset/
+profile.json
+
+# Local backups
+main.py.bak
+
 # macOS
 .DS_Store

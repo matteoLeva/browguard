@@ -3,7 +3,7 @@
   "cooldown_seconds": 12,
   "fps_limit": 15,
   "hide_windows": false,
-  "persist_seconds": 1.2,
+  "persist_seconds": 2.0,
   "phrases": [
     "Stop! Hands away from your face",
     "STOP",
@@ -14,5 +14,5 @@
   ],
   "show_preview": true,
   "threshold": 0.18,
-  "volume": 0.5
+  "volume": 1.0
 }
