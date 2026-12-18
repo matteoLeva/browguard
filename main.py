@@ -4,7 +4,7 @@ BrowGuard — prototipo locale macOS.
 Rileva una mano vicino alle sopracciglia con MediaPipe Face Mesh + Hands.
 Nessun dato lascia il Mac: tutto gira in locale.
 """
-import json, math, os, subprocess, threading, time
+import json, math, os, plistlib, subprocess, sys, threading, time
 from dataclasses import dataclass
 from typing import Optional
 from pathlib import Path
@@ -24,12 +24,14 @@ DEFAULTS = {
     "threshold": 0.18,          # distanza mano-sopracciglia / larghezza viso
     "persist_seconds": 0.5,     # tempo minimo in zona prima dell'allarme
     "cooldown_seconds": 12,     # pausa dopo un allarme
-    "sound_file": "/System/Library/Sounds/Sosumi.aiff",
     "volume": 0.5,              # 0..1 (afplay -v)
+    "hide_windows": False,      # opt-in: F11 Show Desktop (needs Accessibility)
     "show_preview": True,
     "fps_limit": 15,            # risparmio batteria
     "phrases": PHRASES_DEFAULT, # frasi di allarme (lista di testi)
 }
+
+PREVIEW_TITLE = "BrowGuard preview (q to quit)"
 
 # Landmark sopracciglia MediaPipe Face Mesh (468 punti)
 LEFT_BROW = [70, 63, 105, 66, 107]
@@ -40,6 +42,9 @@ BEARD = [152, 176, 400, 172, 397, 148, 377]
 ZONES = LEFT_BROW + RIGHT_BROW + TEMPLES_EARS + BEARD
 # Punte dita + polso MediaPipe Hands (21 punti)
 HAND_POINTS = [4, 8, 12, 16, 20, 0]
+
+_screen_lock_checked_at = 0.0
+_screen_lock_cached = False
 
 
 def load_config():
@@ -57,37 +62,66 @@ def dist(a, b):
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
-def screen_locked():
-    """True se lo schermo macOS è bloccato (richiede pyobjc, opzionale)."""
+def _alarm_volume(cfg):
+    """Parse volume from config, clamp to [0.0, 1.0], fallback 0.5."""
+    try:
+        volume = float(cfg.get("volume", 0.5))
+    except (TypeError, ValueError):
+        volume = 0.5
+    return max(0.0, min(1.0, volume))
+
+
+def _screen_locked_now():
+    """True if the macOS screen is locked. False on non-macOS or error."""
+    if sys.platform != "darwin":
+        return False
     try:
         from Quartz import CGSessionCopyCurrentDictionary
         d = CGSessionCopyCurrentDictionary()
         return bool(d and d.get("CGSSessionScreenIsLocked"))
     except Exception:
+        pass
+    try:
+        raw = subprocess.check_output(
+            ["ioreg", "-n", "Root", "-d1", "-a"],
+            stderr=subprocess.DEVNULL,
+        )
+        data = plistlib.loads(raw)
+        users = data.get("IOConsoleUsers") or []
+        return any(
+            isinstance(entry, dict) and entry.get("CGSSessionScreenIsLocked") == True
+            for entry in users
+        )
+    except Exception:
         return False
 
 
-class Overlay:
-    """Bordo rosso pulsante a schermo intero, senza rubare il focus."""
-    def __init__(self):
-        self._until = 0
+def screen_locked():
+    """True se lo schermo macOS è bloccato. Controllato al massimo ogni 2 secondi."""
+    global _screen_lock_checked_at, _screen_lock_cached
+    now = time.time()
+    if now - _screen_lock_checked_at < 2.0:
+        return _screen_lock_cached
+    _screen_lock_checked_at = now
+    try:
+        _screen_lock_cached = bool(_screen_locked_now())
+    except Exception:
+        _screen_lock_cached = False
+    return _screen_lock_cached
 
-    def flash(self, seconds=1.2):
-        self._until = time.time() + seconds
-        threading.Thread(target=self._run, args=(seconds,), daemon=True).start()
 
-    def _run(self, seconds):
+def _quit_menu_bar():
+    """Quit the optional rumps menu bar app if it is running."""
+    try:
+        import rumps
+    except ImportError:
+        return
+    try:
+        from PyObjCTools import AppHelper
+        AppHelper.callAfter(rumps.quit_application)
+    except Exception:
         try:
-            import tkinter as tk
-            root = tk.Tk()
-            root.attributes("-fullscreen", True)
-            root.attributes("-topmost", True)
-            root.attributes("-alpha", 0.35)
-            root.configure(bg="red")
-            # Non attivare la finestra: su macOS Tk può comunque prendere focus;
-            # il bordo è solo visivo e si chiude da solo.
-            root.after(int(seconds * 1000), root.destroy)
-            root.mainloop()
+            rumps.quit_application()
         except Exception:
             pass
 
@@ -104,7 +138,6 @@ class BrowGuard:
     def __init__(self, cfg):
         self.cfg = cfg
         self.state = State(show_preview=cfg["show_preview"])
-        self.overlay = Overlay()
         if not hasattr(mp, "solutions"):
             raise SystemExit(
                 "MediaPipe troppo nuovo: manca mp.solutions. "
@@ -133,11 +166,14 @@ class BrowGuard:
         phrase = phrases[getattr(self, "_phrase_i", 0) % len(phrases)]
         self._phrase_i = getattr(self, "_phrase_i", 0) + 1
         print("ALLARME:", phrase, flush=True)
-        # Mostra scrivania: nasconde tutte le finestre (Mission Control F11)
-        subprocess.Popen(["osascript", "-e",
-            'tell application "System Events" to key code 103'])
+        if self.cfg.get("hide_windows", False):
+            # Mostra scrivania: nasconde tutte le finestre (Mission Control F11)
+            subprocess.Popen(["osascript", "-e",
+                'tell application "System Events" to key code 103'])
+        volume = _alarm_volume(self.cfg)
         # Voce del Mac a rotazione
-        subprocess.Popen(["afplay", "-v", "1", str(BASE / "sounds" / ("r2d2-%d.wav" % (self._phrase_i % 6)))])
+        subprocess.Popen(["afplay", "-v", str(volume),
+                          str(BASE / "sounds" / ("r2d2-%d.wav" % (self._phrase_i % 6)))])
 
     def min_hand_brow_distance(self, frame):
         """Distanza minima normalizzata mano->sopracciglia, o None."""
@@ -158,70 +194,80 @@ class BrowGuard:
         return best
 
     def run(self):
-        print("BrowGuard attivo. Preview aperta: q per chiuderla, Ctrl+C per uscire.", flush=True)
+        print("BrowGuard active. Press q in the preview window or Ctrl+C in Terminal to quit.",
+              flush=True)
         cap = cv2.VideoCapture(self.cfg["camera_index"])
         frame_interval = 1.0 / max(1, self.cfg["fps_limit"])
-        while self.running:
-            start = time.time()
-            if time.time() < self.state.paused_until or screen_locked():
-                time.sleep(0.5); continue
-            if not self.enabled:
-                if cap.isOpened():
-                    cap.release()
-                import numpy as np
-                frame = np.zeros((480,640,3), dtype=np.uint8)
-                cv2.rectangle(frame, (490,10), (630,60), (0,0,255), -1)
-                cv2.putText(frame, "OFF", (530,45), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255,255,255), 3)
-                cv2.putText(frame, "fotocamera spenta", (180,250), cv2.FONT_HERSHEY_SIMPLEX, 1, (255,255,255), 2)
-                cv2.imshow("BrowGuard preview (q per chiudere)", frame)
-                def _click2(event,x,y,flags,param):
-                    if event == cv2.EVENT_LBUTTONDOWN and x > 490 and y < 60:
-                        self.enabled = True
-                        print("BrowGuard ON", flush=True)
-                cv2.setMouseCallback("BrowGuard preview (q per chiudere)", _click2)
-                cv2.waitKey(200)
-                continue
-            if not cap.isOpened():
-                cap = cv2.VideoCapture(self.cfg["camera_index"])
-            ok, frame = cap.read()
-            if not ok:
-                # Fotocamera occupata da un'altra app (call): aspetta.
-                time.sleep(2)
-                cap.release(); cap = cv2.VideoCapture(self.cfg["camera_index"])
-                continue
-            frame = cv2.flip(frame, 1)
-            d = self.min_hand_brow_distance(frame)
-            now = time.time()
-            if self.enabled and d is not None and d < self.cfg["threshold"]:
-                if self.state.in_zone_since is None:
-                    self.state.in_zone_since = now
-                elif now - self.state.in_zone_since >= self.cfg["persist_seconds"]:
-                    self.alarm()
+        try:
+            while self.running:
+                start = time.time()
+                if time.time() < self.state.paused_until or screen_locked():
+                    if cap.isOpened():
+                        cap.release()
+                    time.sleep(0.5); continue
+                if not self.enabled:
+                    if cap.isOpened():
+                        cap.release()
+                    import numpy as np
+                    frame = np.zeros((480,640,3), dtype=np.uint8)
+                    cv2.rectangle(frame, (490,10), (630,60), (0,0,255), -1)
+                    cv2.putText(frame, "OFF", (530,45), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255,255,255), 3)
+                    cv2.putText(frame, "fotocamera spenta", (180,250), cv2.FONT_HERSHEY_SIMPLEX, 1, (255,255,255), 2)
+                    cv2.imshow(PREVIEW_TITLE, frame)
+                    def _click2(event,x,y,flags,param):
+                        if event == cv2.EVENT_LBUTTONDOWN and x > 490 and y < 60:
+                            self.enabled = True
+                            print("BrowGuard ON", flush=True)
+                    cv2.setMouseCallback(PREVIEW_TITLE, _click2)
+                    if cv2.waitKey(200) & 0xFF == ord("q"):
+                        self.running = False
+                        break
+                    continue
+                if not cap.isOpened():
+                    cap = cv2.VideoCapture(self.cfg["camera_index"])
+                ok, frame = cap.read()
+                if not ok:
+                    # Fotocamera occupata da un'altra app (call): aspetta.
+                    time.sleep(2)
+                    cap.release(); cap = cv2.VideoCapture(self.cfg["camera_index"])
+                    continue
+                frame = cv2.flip(frame, 1)
+                d = self.min_hand_brow_distance(frame)
+                now = time.time()
+                if self.enabled and d is not None and d < self.cfg["threshold"]:
+                    if self.state.in_zone_since is None:
+                        self.state.in_zone_since = now
+                    elif now - self.state.in_zone_since >= self.cfg["persist_seconds"]:
+                        self.alarm()
+                        self.state.in_zone_since = None
+                else:
                     self.state.in_zone_since = None
-            else:
-                self.state.in_zone_since = None
-            if self.state.show_preview:
-                label = f"dist={d:.2f}" if d is not None else "no hand/face"
-                cv2.putText(frame, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX,
-                            1, (0, 0, 255), 2)
-                h, w = frame.shape[:2]
-                color = (0,200,0) if self.enabled else (0,0,255)
-                cv2.rectangle(frame, (w-150,10), (w-10,60), color, -1)
-                cv2.putText(frame, "ON" if self.enabled else "OFF", (w-110,45),
-                            cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255,255,255), 3)
-                cv2.imshow("BrowGuard preview (q per chiudere)", frame)
-                def _click(event,x,y,flags,param):
-                    if event == cv2.EVENT_LBUTTONDOWN and x > w-150 and y < 60:
-                        self.enabled = not self.enabled
-                        print("BrowGuard", "ON" if self.enabled else "OFF", flush=True)
-                cv2.setMouseCallback("BrowGuard preview (q per chiudere)", _click)
-                if cv2.waitKey(1) & 0xFF == ord("q"):
-                    self.state.show_preview = False
-                    cv2.destroyAllWindows()
-            elapsed = time.time() - start
-            time.sleep(max(0, frame_interval - elapsed))
-        cap.release()
-        cv2.destroyAllWindows()
+                if self.state.show_preview:
+                    label = f"dist={d:.2f}" if d is not None else "no hand/face"
+                    cv2.putText(frame, label, (20, 40), cv2.FONT_HERSHEY_SIMPLEX,
+                                1, (0, 0, 255), 2)
+                    h, w = frame.shape[:2]
+                    color = (0,200,0) if self.enabled else (0,0,255)
+                    cv2.rectangle(frame, (w-150,10), (w-10,60), color, -1)
+                    cv2.putText(frame, "ON" if self.enabled else "OFF", (w-110,45),
+                                cv2.FONT_HERSHEY_SIMPLEX, 1.2, (255,255,255), 3)
+                    cv2.imshow(PREVIEW_TITLE, frame)
+                    def _click(event,x,y,flags,param):
+                        if event == cv2.EVENT_LBUTTONDOWN and x > w-150 and y < 60:
+                            self.enabled = not self.enabled
+                            print("BrowGuard", "ON" if self.enabled else "OFF", flush=True)
+                    cv2.setMouseCallback(PREVIEW_TITLE, _click)
+                    if cv2.waitKey(1) & 0xFF == ord("q"):
+                        self.running = False
+                        break
+                elapsed = time.time() - start
+                time.sleep(max(0, frame_interval - elapsed))
+        except KeyboardInterrupt:
+            pass
+        finally:
+            cap.release()
+            cv2.destroyAllWindows()
+            _quit_menu_bar()
 
 
 def run_with_tray(guard):

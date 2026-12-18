@@ -2,6 +2,7 @@
   "camera_index": 0,
   "cooldown_seconds": 12,
   "fps_limit": 15,
+  "hide_windows": false,
   "persist_seconds": 1.2,
   "phrases": [
     "Stop! Hands away from your face",
@@ -12,7 +13,6 @@
     "Basta così..."
   ],
   "show_preview": true,
-  "sound_file": "/System/Library/Sounds/Sosumi.aiff",
   "threshold": 0.18,
   "volume": 0.5
 }
