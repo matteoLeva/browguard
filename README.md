@@ -14,9 +14,9 @@ It runs entirely on your Mac. Face and hand tracking use [MediaPipe](https://git
   - **beard** (chin and jaw)
 - The distance is normalized by the width of the face, so it stays roughly stable when you move closer to or farther from the camera.
 - If a hand stays inside the threshold for at least `persist_seconds`, BrowGuard triggers an **alarm**:
-  - it shows the desktop, hiding all windows (the macOS "Show Desktop" shortcut, F11);
-  - it plays one of the robotic R2-D2-style sounds in [`sounds/`](sounds/) at full volume, rotating through the six files;
-  - it prints the next alert phrase in the Terminal, rotating through the configurable `phrases` list.
+  - it plays one of the robotic R2-D2-style sounds in [`sounds/`](sounds/) at the configured `volume`, rotating through the six files;
+  - it prints the next alert phrase in the Terminal, rotating through the configurable `phrases` list;
+  - if `"hide_windows": true` is set in `config.json`, it also shows the desktop, hiding all windows (the macOS "Show Desktop" shortcut, F11). This is off by default.
 - After an alarm there is a pause of `cooldown_seconds` before another one can fire.
 - A live **preview** window shows the camera feed, the current distance (`dist=...`), and a clickable **ON/OFF** button in the top-right corner.
 
@@ -24,21 +24,22 @@ It runs entirely on your Mac. Face and hand tracking use [MediaPipe](https://git
 
 Some people repeatedly pull or pluck their eyebrows, eyelashes, hair, or beard, often without noticing. This is known as **trichotillomania** and belongs to the group of body-focused repetitive behaviors (BFRBs).
 
-BrowGuard is an experiment in gentle, immediate awareness: the moment a hand lingers near one of those areas, the screen clears and a sound plays, which can help you notice the habit and interrupt it.
+BrowGuard is an experiment in gentle, immediate awareness: the moment a hand lingers near one of those areas, a sound plays, which can help you notice the habit and interrupt it.
 
 ## Privacy
 
 - **100% local.** All video processing happens on your Mac.
 - **Zero network.** The app makes no network requests and sends no data anywhere.
 - **No recordings.** Camera frames are analyzed in memory and are never saved or uploaded.
+- **Webcam released when idle.** The camera is closed (green LED off) when BrowGuard is switched **OFF**, paused, the screen is locked, or the app is quit.
+- **Camera permission only, by default.** BrowGuard does not need Accessibility permission unless you opt in to hiding windows.
 - The only file the app writes is `config.json`, and only if you change settings from the optional menu bar (see below).
 
 ## Requirements
 
-- **macOS** (the alarm uses `osascript`, `afplay`, and the F11 "Show Desktop" shortcut).
+- **macOS** (the alarm uses `afplay`; hiding windows, when enabled, uses `osascript` and the F11 "Show Desktop" shortcut).
 - **Python 3.11** (for example from Homebrew: `brew install python@3.11`).
 - A webcam.
-- Tkinter is optional and only used for a short red flash overlay; the standard python.org builds include it.
 
 ## Installation
 
@@ -59,16 +60,18 @@ Alternatively, `bash run.sh` creates the virtual environment, installs `requirem
 
 Keep the `sounds/` folder next to `main.py`: the alarm plays `sounds/r2d2-0.wav` … `sounds/r2d2-5.wav`.
 
-To quit, press **Ctrl+C** in the Terminal. Pressing **q** in the preview window only closes the preview; detection keeps running.
+To quit, press **q** in the preview window or **Ctrl+C** in the Terminal. Either action stops the app and releases the camera.
 
 ## macOS permissions
 
 macOS will ask for these the first time they are needed. You can also grant them manually in **System Settings → Privacy & Security**:
 
-1. **Camera** — open **Camera** and enable the app that runs BrowGuard (usually **Terminal**, or iTerm, or your editor's terminal). Without it the preview stays black and nothing is detected.
-2. **Accessibility** — open **Accessibility** and enable the same app (Terminal, iTerm, …). This lets BrowGuard send the F11 "Show Desktop" keystroke that hides your windows during an alarm. Without it, the sound still plays but the windows are not hidden.
+1. **Camera** (required) — open **Camera** and enable the app that runs BrowGuard (usually **Terminal**, or iTerm, or your editor's terminal). Without it the preview stays black and nothing is detected.
+2. **Accessibility** (optional) — needed only if you set `"hide_windows": true` in `config.json`. Open **Accessibility** and enable the same app (Terminal, iTerm, …). This lets BrowGuard send the F11 "Show Desktop" keystroke that hides your windows during an alarm.
 
-If macOS asks whether the app may control "System Events", allow it.
+`hide_windows` is off by default because granting Accessibility to Terminal (or iTerm) gives broad control of your Mac to any script you run there. Leave it off unless you specifically want windows hidden on each alarm and accept that permission.
+
+If you enable window hiding and macOS asks whether the app may control "System Events", allow it.
 
 ## Configuration and threshold tuning
 
@@ -83,8 +86,8 @@ Settings live in [`config.json`](config.json) next to `main.py`. Edit it and res
 | `camera_index` | `0` | Camera to use (`0` is usually the built-in webcam). |
 | `fps_limit` | `15` | Maximum processed frames per second, to save battery. |
 | `show_preview` | `true` | Open the preview window at startup. |
-| `sound_file` | system sound | Kept for compatibility; the alarm currently plays the files in `sounds/`. |
-| `volume` | `0.5` | Kept for compatibility; the alarm sounds are currently played at full volume. |
+| `hide_windows` | `false` | If `true`, hide all windows (F11 Show Desktop) on each alarm. Requires Accessibility permission. |
+| `volume` | `0.5` | Alarm playback volume from `0.0` (silent) to `1.0` (full). Passed to `afplay -v`. |
 
 Tuning tips:
 
@@ -113,6 +116,12 @@ The preview window has an **ON/OFF** button in the top-right corner:
 - **OFF** (red): click the button to switch off. BrowGuard **releases the camera**, so the green camera LED turns off, and shows a black screen labeled "fotocamera spenta" (camera off) with a red **OFF** button.
 - Click the button again to switch back **ON**; the camera is reopened automatically.
 
+The same camera release happens while BrowGuard is paused or the screen is locked.
+
+## Quitting
+
+Press **q** in the preview window (whether BrowGuard is ON or OFF) or **Ctrl+C** in the Terminal. The app exits and releases the camera. If the optional menu bar is running, it quits as well.
+
 ## Optional menu bar
 
 If the `rumps` package is installed, BrowGuard also shows a menu bar icon with pause, preview, sensitivity, and cooldown controls. `rumps` is not part of `requirements.txt`; without it the app runs from the Terminal.
@@ -124,7 +133,7 @@ If the `rumps` package is installed, BrowGuard also shows a menu bar icon with p
 - A hand passing near the face for other reasons (glasses, drinking, scratching) can trigger a false alarm; `persist_seconds` reduces this.
 - Hands or face partly out of frame, strong backlighting, or a covered camera reduce accuracy.
 - Zones are approximated from face landmarks; the app does not know whether you are actually pulling hair.
-- Showing the desktop depends on the F11 shortcut and Accessibility permission, and on your Mission Control settings.
+- Showing the desktop is optional (`hide_windows`) and depends on the F11 shortcut, Accessibility permission, and your Mission Control settings.
 - If another app (for example a video call) is using the camera, BrowGuard waits and retries.
 - macOS only.
 
